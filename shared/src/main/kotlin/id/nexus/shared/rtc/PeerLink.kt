@@ -1,6 +1,7 @@
 package id.nexus.shared.rtc
 
 import android.content.Context
+import android.content.Intent
 import id.nexus.shared.signal.Signal
 import id.nexus.shared.signal.SignalCodec
 import id.nexus.shared.signal.SignalKind
@@ -12,14 +13,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnection.PeerConnectionState
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import org.webrtc.VideoTrack
 import java.nio.ByteBuffer
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -41,9 +47,9 @@ private object RtcInit {
 }
 
 /**
- * Satu koneksi P2P (WebRTC data channel) antara Controller dan Client.
- * Signaling bersifat manual/non-trickle: SDP lengkap dengan kandidat ICE dipertukarkan
- * lewat QR atau teks, jadi tidak butuh server.
+ * Satu koneksi P2P (WebRTC: data channel + opsional video channel layar) antara
+ * Controller dan Client. Signaling bersifat manual/non-trickle: SDP lengkap dengan
+ * kandidat ICE dipertukarkan lewat QR atau teks, jadi tidak butuh server.
  */
 class PeerLink(context: Context) {
     private val appContext = context.applicationContext
@@ -54,6 +60,9 @@ class PeerLink(context: Context) {
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val messages: SharedFlow<String> = _messages
 
+    private val _remoteVideo = MutableStateFlow<VideoTrack?>(null)
+    val remoteVideoTrack: StateFlow<VideoTrack?> = _remoteVideo
+
     private var factory: PeerConnectionFactory? = null
     private var connection: PeerConnection? = null
     private var channel: DataChannel? = null
@@ -62,23 +71,36 @@ class PeerLink(context: Context) {
     @Volatile
     private var generation = 0
 
-    /** Dipanggil oleh Client: membuat kode undangan (offer). */
+    /** Client, tanpa berbagi layar (mis. untuk uji koneksi saja): membuat kode undangan. */
     suspend fun createOffer(): String {
         val conn = newConnection()
         val dc = conn.createDataChannel("nexus", DataChannel.Init())
             ?: error("Gagal membuat data channel")
         attach(dc)
-        _state.value = LinkState.GATHERING
-
-        val offer = createSdp { conn.createOffer(it, MediaConstraints()) }
-        setSdp(conn, local = true, description = offer)
-        awaitGathering()
-
-        _state.value = LinkState.WAITING
-        return SignalCodec.encode(Signal(SignalKind.OFFER, conn.localDescription.description))
+        return finishOffer(conn)
     }
 
-    /** Dipanggil oleh Controller: menerima undangan, menghasilkan kode jawaban (answer). */
+    /** Client: membuat kode undangan sambil menyertakan video layar perangkat ini. */
+    suspend fun createOfferWithScreenShare(
+        shareContext: Context,
+        projectionData: Intent,
+        widthPx: Int,
+        heightPx: Int,
+    ): Pair<String, ScreenShare> {
+        val conn = newConnection()
+        val dc = conn.createDataChannel("nexus", DataChannel.Init())
+            ?: error("Gagal membuat data channel")
+        attach(dc)
+
+        val share = ScreenShare(requireNotNull(factory), shareContext, projectionData)
+        share.start(widthPx, heightPx)
+        conn.addTrack(requireNotNull(share.track), listOf("nexus-stream"))
+
+        val payload = finishOffer(conn)
+        return payload to share
+    }
+
+    /** Controller: menerima undangan, menghasilkan kode jawaban (answer). */
     suspend fun acceptOffer(payload: String): String {
         val signal = SignalCodec.decode(payload)
         require(signal != null && signal.kind == SignalKind.OFFER) {
@@ -96,7 +118,7 @@ class PeerLink(context: Context) {
         return SignalCodec.encode(Signal(SignalKind.ANSWER, conn.localDescription.description))
     }
 
-    /** Dipanggil oleh Client: menerapkan kode jawaban dari Controller. */
+    /** Client: menerapkan kode jawaban dari Controller. */
     suspend fun acceptAnswer(payload: String) {
         val signal = SignalCodec.decode(payload)
         require(signal != null && signal.kind == SignalKind.ANSWER) {
@@ -127,13 +149,25 @@ class PeerLink(context: Context) {
 
     // ---------------------------------------------------------------- internal
 
+    private suspend fun finishOffer(conn: PeerConnection): String {
+        _state.value = LinkState.GATHERING
+        val offer = createSdp { conn.createOffer(it, MediaConstraints()) }
+        setSdp(conn, local = true, description = offer)
+        awaitGathering()
+        _state.value = LinkState.WAITING
+        return SignalCodec.encode(Signal(SignalKind.OFFER, conn.localDescription.description))
+    }
+
     private fun newConnection(): PeerConnection {
         disposeAll()
         RtcInit.ensure(appContext)
         val gen = ++generation
         gathered = CompletableDeferred()
 
-        val newFactory = PeerConnectionFactory.builder().createPeerConnectionFactory()
+        val newFactory = PeerConnectionFactory.builder()
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(NexusEgl.base.eglBaseContext, true, true))
+            .setVideoDecoderFactory(DefaultVideoDecoderFactory(NexusEgl.base.eglBaseContext))
+            .createPeerConnectionFactory()
         val config = PeerConnection.RTCConfiguration(IceConfig.servers()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
@@ -158,10 +192,10 @@ class PeerLink(context: Context) {
         channel = null
         connection = null
         factory = null
+        _remoteVideo.value = null
     }
 
     private suspend fun awaitGathering() {
-        // Jika kandidat lambat, pakai yang sudah terkumpul setelah batas waktu.
         withTimeoutOrNull(7_000) { gathered.await() }
     }
 
@@ -195,6 +229,14 @@ class PeerLink(context: Context) {
         override fun onRenegotiationNeeded() {}
         override fun onDataChannel(dc: DataChannel?) {
             if (gen == generation && dc != null) attach(dc)
+        }
+        override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
+            val track = receiver?.track()
+            if (gen == generation && track is VideoTrack) _remoteVideo.value = track
+        }
+        override fun onTrack(transceiver: org.webrtc.RtpTransceiver?) {
+            val track = transceiver?.receiver?.track()
+            if (gen == generation && track is VideoTrack) _remoteVideo.value = track
         }
         override fun onConnectionChange(newState: PeerConnectionState?) {
             if (gen != generation) return
