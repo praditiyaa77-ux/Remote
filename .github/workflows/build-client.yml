@@ -1,0 +1,35 @@
+name: Build Client
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # Opsional. Kosongkan jika belum punya server TURN.
+      NEXUS_TURN_URL: ${{ secrets.NEXUS_TURN_URL }}
+      NEXUS_TURN_USER: ${{ secrets.NEXUS_TURN_USER }}
+      NEXUS_TURN_PASS: ${{ secrets.NEXUS_TURN_PASS }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Build debug APK
+        run: gradle :client:assembleDebug --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-client-debug-apk
+          path: client/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
